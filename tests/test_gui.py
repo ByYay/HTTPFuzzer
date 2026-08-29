@@ -164,7 +164,7 @@ class MainWindowTests(unittest.TestCase):
             window.match_edit.setPlainText("result=")
             window.url_encode_payloads_check.setChecked(True)
             window.start_fuzzing()
-            self.assertFalse(window.results_table.isSortingEnabled())
+            self.assertTrue(window.results_table.isSortingEnabled())
 
             deadline = time.monotonic() + 5
             while window.worker is not None and time.monotonic() < deadline:
@@ -186,10 +186,10 @@ class MainWindowTests(unittest.TestCase):
                 any("must-not-be-used" in record.request_raw for record in window.records.values())
             )
             self.assertEqual(
-                [window.results_table.item(row, 0).text() for row in range(2)],
+                [window.result_proxy.index(row, 0).data() for row in range(2)],
                 ["1", "2"],
             )
-            window.results_table.setCurrentCell(0, 0)
+            window.results_table.setCurrentIndex(window.result_proxy.index(0, 0))
             self.app.processEvents()
             self.assertIn("GET /", window.request_view.toPlainText())
             self.assertIn("result=/", window.response_body_view.toPlainText())
@@ -235,6 +235,29 @@ class MainWindowTests(unittest.TestCase):
         finally:
             restored.close()
             restored_settings.sync()
+
+    def test_large_wordlist_is_imported_lazily_without_editor_rendering(self) -> None:
+        wordlist_path = Path(__file__).with_name(f".large_wordlist_{uuid.uuid4().hex}.txt")
+        wordlist_path.write_text("alpha\n\nbeta\ngamma\n", encoding="utf-8")
+        window = MainWindow(self.settings)
+        try:
+            window.PAYLOAD_PREVIEW_MAX_BYTES = 1
+            window._begin_payload_file_import(str(wordlist_path))
+            deadline = time.monotonic() + 5
+            while window.payload_file_loader is not None and time.monotonic() < deadline:
+                self.app.processEvents()
+                time.sleep(0.01)
+            self.app.processEvents()
+
+            self.assertIsNone(window.payload_file_loader, "Wordlist import did not finish in time")
+            self.assertEqual(window.payload_file_counts[0], 3)
+            self.assertEqual(window.payload_edit.toPlainText(), "")
+            self.assertTrue(window.payload_edit.isReadOnly())
+            self.assertIn("Contents are not displayed", window.payload_source_label.text())
+            self.assertEqual(list(window._payload_sets()[0]), ["alpha", "beta", "gamma"])
+        finally:
+            window.close()
+            wordlist_path.unlink(missing_ok=True)
 
     def test_forkstrike_uses_the_set_mapped_to_each_fuzzing_field(self) -> None:
         class Handler(BaseHTTPRequestHandler):

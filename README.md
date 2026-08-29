@@ -7,7 +7,7 @@ identify meaningful response differences from a single interface.
 ![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![PySide6](https://img.shields.io/badge/GUI-PySide6-41CD52?logo=qt&logoColor=white)
 ![httpx](https://img.shields.io/badge/HTTP-httpx-35d0ba)
-![Tests](https://img.shields.io/badge/tests-21%20passing-22c55e)
+![Tests](https://img.shields.io/badge/tests-24%20passing-22c55e)
 
 > [!IMPORTANT]
 > Use this tool only against systems you own, systems you are explicitly authorized to test, or
@@ -40,6 +40,7 @@ created without sending any network requests.
 - Raw HTTP request editor with multiple `§...§` injection fields
 - Direct payload set selection for every fuzzing field
 - Multiple named payload sets with local persistence and file loading
+- Lazy, background import for large wordlists without rendering them in the editor
 - Four fuzz strategies: **Snipe**, **Battle Ram**, **Forkstrike**, and **Cluster Blast**
 - Concurrent request execution with `httpx.AsyncClient`
 - Controlled cancellation, request timeout, global delay, and transport retries
@@ -145,6 +146,9 @@ and the authorized capacity of the target environment before starting.
 - Use **+ Set**, **Rename**, and **− Set** to manage sets.
 - Every non-empty editor line is treated as a separate payload.
 - **Load File…** loads lines from a plain-text file into the active set.
+- Files up to 2 MiB remain editable in the payload editor. Larger wordlists are counted in a
+  background thread and kept as file-backed sources: the interface shows an import summary instead
+  of rendering millions of lines, while fuzzing still reads every non-empty line lazily.
 - **Add Payload** inserts a new line at the current cursor position.
 - **Delete Selected** removes only the selected text or lines.
 - Every `§...§` position appears as a separate row under **Fuzzing field → payload set**.
@@ -201,9 +205,9 @@ The application records the following values for every completed request:
 | Time | Total request duration |
 | Match | Match and extraction summary |
 
-Sorting is temporarily disabled while fuzzing is active, so newly completed requests are appended
-to the bottom of the table. Column sorting is restored when the run ends. The Filter field searches
-across every visible column.
+Column sorting and filtering remain available while fuzzing is active. Completed requests are
+delivered to the results model in small batches so live sorting does not force a full table rebuild
+for every response. The Filter field searches across every visible column.
 
 Cells are highlighted when a status code, response length, or response duration differs
 significantly from the majority. Highlighting is a review aid and does not by itself indicate a
@@ -225,6 +229,15 @@ responses are rendered as safe text. **View Source** switches directly to the Bo
 
 ```text
 .
+├── .github/
+│   ├── workflows/
+│   │   └── tests.yml
+│   └── dependabot.yml
+├── .gitattributes
+├── .gitignore
+├── CONTRIBUTING.md
+├── LICENSE
+├── SECURITY.md
 ├── main.py
 ├── requirements.txt
 ├── README.md
@@ -273,12 +286,26 @@ The test suite covers:
 - URL encoding
 - Matching, inverted matching, and regex extraction
 - Async execution, retries, and controlled cancellation
+- Live result sorting with batched, model-based table updates
+- Lazy large-wordlist inspection, iteration, and editor bypass
 - Real loopback HTTP server integration
 - Payload set and mapping persistence
 - GUI workflow and response viewer behavior
 
 Headless QtWebEngine tests may print GPU fallback messages. If the test result is `OK`, these
 messages only indicate that the rendering layer selected a fallback path.
+
+GitHub Actions runs the same test suite on Python 3.10 and 3.13 for every push and pull request.
+Dependabot checks the Python and GitHub Actions dependencies weekly.
+
+## Public repository hygiene
+
+- Local wordlists, captured traffic, result folders, environment files, private keys, virtual
+  environments, caches, and logs are excluded through `.gitignore`.
+- Do not upload raw requests or screenshots that contain authorization headers, cookies, tokens,
+  internal hostnames, personal paths, or customer data.
+- Report potential vulnerabilities through the process described in `SECURITY.md`.
+- Review the final staged file list before every public release.
 
 ## Limitations
 
@@ -299,5 +326,4 @@ messages only indicate that the rendering layer selected a fallback path.
 
 ## License
 
-No license file has been selected for this repository. Before publishing it publicly, add a
-`LICENSE` file that reflects the intended permissions for use, modification, and distribution.
+This project is released under the [MIT License](LICENSE).

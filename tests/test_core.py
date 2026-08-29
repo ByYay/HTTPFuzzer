@@ -2,18 +2,22 @@ from __future__ import annotations
 
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import threading
 import time
 import unittest
+import uuid
 
 import httpx
 
 from core.fuzz_engine import FuzzEngine
 from core.payload_engine import (
+    FilePayloadSource,
     PayloadError,
     fuzz_case_count,
     extract_positions,
     generate_fuzz_cases,
+    inspect_payload_file,
     render_positions,
 )
 from core.request_parser import RequestParseError, parse_raw_request
@@ -49,6 +53,39 @@ class RequestParserTests(unittest.TestCase):
 
 
 class PayloadEngineTests(unittest.TestCase):
+    def test_large_payload_file_stays_lazy_and_can_drive_cluster_blast(self) -> None:
+        path = Path(__file__).with_name(f".core_wordlist_{uuid.uuid4().hex}.txt")
+        try:
+            path.write_text("alpha\n\nbeta\ngamma\n", encoding="utf-8")
+            inspection = inspect_payload_file(path, preview_limit_bytes=1)
+            self.assertIsNone(inspection.preview_text)
+            self.assertEqual(inspection.payload_count, 3)
+
+            source = FilePayloadSource(inspection.path, inspection.payload_count)
+            self.assertEqual(len(source), 3)
+            self.assertEqual(list(source), ["alpha", "beta", "gamma"])
+            cases = list(
+                generate_fuzz_cases(
+                    "GET /§A§/§B§ HTTP/1.1\nHost: example.test",
+                    FuzzStrategy.CLUSTER_BLAST,
+                    [source, ["1", "2"]],
+                )
+            )
+            self.assertEqual(len(cases), 6)
+            self.assertIn("GET /gamma/2 ", cases[-1].raw_request)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_small_payload_file_returns_editor_preview(self) -> None:
+        path = Path(__file__).with_name(f".core_small_wordlist_{uuid.uuid4().hex}.txt")
+        try:
+            path.write_text("one\ntwo\n", encoding="utf-8")
+            inspection = inspect_payload_file(path, preview_limit_bytes=1024)
+            self.assertEqual(inspection.preview_text, "one\ntwo")
+            self.assertEqual(inspection.payload_count, 2)
+        finally:
+            path.unlink(missing_ok=True)
+
     def test_extract_and_render_positions(self) -> None:
         self.assertEqual(extract_positions(TEMPLATE), ["acme", "admin", "FUZZ"])
         rendered = render_positions(TEMPLATE, ["one", "two", "three"])

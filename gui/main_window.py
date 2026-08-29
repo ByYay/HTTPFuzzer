@@ -3,12 +3,24 @@ from __future__ import annotations
 import asyncio
 import html
 import json
+import random
 import re
 import statistics
 import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QSettings,
+    QSortFilterProxyModel,
+    Qt,
+    QThread,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QColor, QCloseEvent, QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWebEngineCore import (
     QWebEnginePage,
@@ -42,8 +54,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QSplitter,
     QTabWidget,
-    QTableWidget,
-    QTableWidgetItem,
+    QTableView,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -51,10 +62,14 @@ from PySide6.QtWidgets import (
 
 from core.fuzz_engine import FuzzEngine
 from core.payload_engine import (
+    FilePayloadSource,
     PayloadError,
+    PayloadFileInspection,
+    PayloadSource,
     fuzz_case_count,
     extract_positions,
     generate_fuzz_cases,
+    inspect_payload_file,
     render_positions,
     validate_payload_sets,
 )
@@ -70,15 +85,206 @@ Content-Type: application/x-www-form-urlencoded
 username=admin&password=§FUZZ§"""
 
 
-class NumericTableItem(QTableWidgetItem):
-    SORT_ROLE = Qt.ItemDataRole.UserRole + 1
+class RunningMedian:
+    MAX_SAMPLES = 4096
 
-    def __lt__(self, other: QTableWidgetItem) -> bool:
-        left = self.data(self.SORT_ROLE)
-        right = other.data(self.SORT_ROLE)
-        if left is not None and right is not None:
-            return left < right
-        return super().__lt__(other)
+    def __init__(self) -> None:
+        self.samples: list[float] = []
+        self._seen = 0
+        self._random = random.Random(0)
+        self._value = 0.0
+
+    def clear(self) -> None:
+        self.samples.clear()
+        self._seen = 0
+        self._random.seed(0)
+        self._value = 0.0
+
+    def add(self, value: float) -> None:
+        self._seen += 1
+        if len(self.samples) < self.MAX_SAMPLES:
+            self.samples.append(value)
+        else:
+            slot = self._random.randrange(self._seen)
+            if slot < self.MAX_SAMPLES:
+                self.samples[slot] = value
+        if len(self.samples) <= 4:
+            self.refresh()
+
+    def refresh(self) -> None:
+        self._value = statistics.median(self.samples) if self.samples else 0.0
+
+    @property
+    def value(self) -> float:
+        return self._value
+
+
+class ResultTableModel(QAbstractTableModel):
+    HEADERS = ("#", "Payload", "Status", "Length", "Words", "Lines", "Time", "Match")
+    SORT_ROLE = Qt.ItemDataRole.UserRole + 1
+    SEARCH_ROLE = Qt.ItemDataRole.UserRole + 2
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.records: list[ResponseRecord] = []
+        self._search_texts: list[str] = []
+        self._status_counts: dict[int, int] = {}
+        self._successful_count = 0
+        self._length_median = RunningMedian()
+        self._time_median = RunningMedian()
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.records)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self.HEADERS)
+
+    def headerData(
+        self,
+        section: int,
+        orientation: Qt.Orientation,
+        role: int = Qt.ItemDataRole.DisplayRole,
+    ):
+        if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
+            return self.HEADERS[section]
+        return super().headerData(section, orientation, role)
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not 0 <= index.row() < len(self.records):
+            return None
+        record = self.records[index.row()]
+        column = index.column()
+        if role == Qt.ItemDataRole.DisplayRole:
+            return self._display_values(record)[column]
+        if role == self.SORT_ROLE:
+            return self._sort_value(record, column)
+        if role == self.SEARCH_ROLE:
+            return self._search_texts[index.row()]
+        if role == Qt.ItemDataRole.UserRole:
+            return record.sequence
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if column == 2 and record.error:
+                return record.error
+            if column == 7 and record.match_summary:
+                return record.match_summary
+        if role == Qt.ItemDataRole.BackgroundRole:
+            return self._background(record, column)
+        return None
+
+    def append_records(self, records: list[ResponseRecord]) -> None:
+        if not records:
+            return
+        first = len(self.records)
+        self.beginInsertRows(QModelIndex(), first, first + len(records) - 1)
+        for record in records:
+            self.records.append(record)
+            display_values = self._display_values(record)
+            self._search_texts.append(" ".join(display_values).casefold())
+            if record.status_code is not None:
+                self._successful_count += 1
+                self._status_counts[record.status_code] = (
+                    self._status_counts.get(record.status_code, 0) + 1
+                )
+                self._length_median.add(record.length)
+                self._time_median.add(record.elapsed_ms)
+        self.endInsertRows()
+
+    def clear(self) -> None:
+        self.beginResetModel()
+        self.records.clear()
+        self._search_texts.clear()
+        self._status_counts.clear()
+        self._successful_count = 0
+        self._length_median.clear()
+        self._time_median.clear()
+        self.endResetModel()
+
+    def refresh_highlights(self) -> None:
+        if not self.records:
+            return
+        self._length_median.refresh()
+        self._time_median.refresh()
+        self.dataChanged.emit(
+            self.index(0, 2),
+            self.index(len(self.records) - 1, 6),
+            [Qt.ItemDataRole.BackgroundRole],
+        )
+
+    def record_at(self, row: int) -> ResponseRecord | None:
+        return self.records[row] if 0 <= row < len(self.records) else None
+
+    @staticmethod
+    def _display_values(record: ResponseRecord) -> tuple[str, ...]:
+        return (
+            str(record.sequence),
+            record.payload_label,
+            str(record.status_code) if record.status_code is not None else "ERR",
+            str(record.length),
+            str(record.words),
+            str(record.lines),
+            f"{record.elapsed_ms:.0f} ms",
+            record.match_summary,
+        )
+
+    @staticmethod
+    def _sort_value(record: ResponseRecord, column: int):
+        if column == 0:
+            return record.sequence
+        if column == 1:
+            return record.payload_label.casefold()
+        if column == 2:
+            return record.status_code if record.status_code is not None else -1
+        if column == 3:
+            return record.length
+        if column == 4:
+            return record.words
+        if column == 5:
+            return record.lines
+        if column == 6:
+            return record.elapsed_ms
+        return record.match_summary.casefold()
+
+    def _background(self, record: ResponseRecord, column: int) -> QColor | None:
+        if column == 2 and record.status_code is None:
+            return QColor("#6e2931")
+        if record.status_code is None:
+            return None
+        if column == 2 and self._successful_count >= 3:
+            modal_count = max(self._status_counts.values(), default=0)
+            status_count = self._status_counts.get(record.status_code, 0)
+            if status_count < modal_count and status_count <= max(1, self._successful_count // 3):
+                return QColor("#31577d")
+        if column == 3 and self._successful_count >= 4:
+            median = self._length_median.value
+            if abs(record.length - median) > max(30, median * 0.25):
+                return QColor("#3d356f")
+        if column == 6 and self._successful_count >= 4:
+            median = self._time_median.value
+            if abs(record.elapsed_ms - median) > max(300, median):
+                return QColor("#56477d")
+        return None
+
+
+class ResultFilterProxyModel(QSortFilterProxyModel):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._needle = ""
+
+    def set_filter_text(self, text: str) -> None:
+        needle = text.casefold().strip()
+        if needle == self._needle:
+            return
+        self._needle = needle
+        self.invalidateFilter()
+
+    def filterAcceptsRow(self, source_row: int, source_parent: QModelIndex) -> bool:
+        if not self._needle:
+            return True
+        model = self.sourceModel()
+        if model is None:
+            return False
+        value = model.index(source_row, 0, source_parent).data(ResultTableModel.SEARCH_ROLE)
+        return self._needle in (value or "")
 
 
 class PositionMappingRow(QWidget):
@@ -126,16 +332,42 @@ class OfflinePreviewPage(QWebEnginePage):
         return url.scheme().lower() in self.ALLOWED_SCHEMES
 
 
+class PayloadFileLoader(QThread):
+    loaded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, path: str, preview_limit_bytes: int, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.path = path
+        self.preview_limit_bytes = preview_limit_bytes
+
+    def run(self) -> None:
+        try:
+            inspection = inspect_payload_file(
+                self.path,
+                self.preview_limit_bytes,
+                self.isInterruptionRequested,
+            )
+        except InterruptedError:
+            return
+        except PayloadError as exc:
+            self.failed.emit(str(exc))
+            return
+        self.loaded.emit(inspection)
+
+
 class FuzzWorker(QThread):
-    result_ready = Signal(object)
+    result_batch_ready = Signal(object)
     fuzz_completed = Signal(bool)
     fuzz_failed = Signal(str)
+    RESULT_BATCH_SIZE = 100
+    RESULT_BATCH_INTERVAL_SECONDS = 0.1
 
     def __init__(
         self,
         raw_template: str,
         strategy: FuzzStrategy,
-        payload_sets: list[list[str]],
+        payload_sets: list[PayloadSource],
         config: FuzzConfig,
         rules: AnalysisRules,
         parent: QWidget | None = None,
@@ -152,6 +384,21 @@ class FuzzWorker(QThread):
         self.stop_event.set()
 
     def run(self) -> None:
+        pending_records: list[ResponseRecord] = []
+        last_emitted_at = 0.0
+
+        def collect_result(record: ResponseRecord) -> None:
+            nonlocal last_emitted_at
+            pending_records.append(record)
+            now = time.monotonic()
+            if (
+                len(pending_records) >= self.RESULT_BATCH_SIZE
+                or now - last_emitted_at >= self.RESULT_BATCH_INTERVAL_SECONDS
+            ):
+                self.result_batch_ready.emit(list(pending_records))
+                pending_records.clear()
+                last_emitted_at = now
+
         try:
             analyzer = ResponseAnalyzer(self.rules)
             engine = FuzzEngine(self.config, analyzer, self.stop_event)
@@ -161,16 +408,21 @@ class FuzzWorker(QThread):
                 self.payload_sets,
                 self.config.url_encode_payloads,
             )
-            stopped = asyncio.run(engine.run(cases, self.result_ready.emit))
+            stopped = asyncio.run(engine.run(cases, collect_result))
         except Exception as exc:  # The exception is surfaced in the GUI thread.
+            if pending_records:
+                self.result_batch_ready.emit(list(pending_records))
             self.fuzz_failed.emit(f"{type(exc).__name__}: {exc}")
             return
+        if pending_records:
+            self.result_batch_ready.emit(list(pending_records))
         self.fuzz_completed.emit(stopped)
 
 
 class MainWindow(QMainWindow):
     PAYLOAD_SETTINGS_KEY = "payload_sets/v1"
     POSITION_MAPPING_SETTINGS_KEY = "payload_sets/position_mapping_v1"
+    PAYLOAD_PREVIEW_MAX_BYTES = 2 * 1024 * 1024
 
     def __init__(self, settings: QSettings | None = None) -> None:
         super().__init__()
@@ -181,7 +433,14 @@ class MainWindow(QMainWindow):
         self.settings = settings if settings is not None else QSettings(
             "Local Security Tools", "HTTP Fuzzer"
         )
-        self.payload_set_names, self.payload_documents = self._load_payload_sets()
+        (
+            self.payload_set_names,
+            self.payload_documents,
+            self.payload_file_paths,
+            self.payload_file_counts,
+            self.payload_file_sizes,
+            self.payload_file_mtimes,
+        ) = self._load_payload_sets()
         self.position_payload_set_indices = self._load_position_payload_mapping()
         self.active_payload_index = 0
         self.active_position_index: int | None = 0
@@ -190,6 +449,8 @@ class MainWindow(QMainWindow):
         self._updating_position_mapping = False
         self.records: dict[int, ResponseRecord] = {}
         self.worker: FuzzWorker | None = None
+        self.payload_file_loader: PayloadFileLoader | None = None
+        self._payload_import_target_index: int | None = None
         self.expected_results = 0
         self.completed_results = 0
         self._fuzz_outcome = ""
@@ -198,6 +459,11 @@ class MainWindow(QMainWindow):
         self._payload_save_timer.setSingleShot(True)
         self._payload_save_timer.setInterval(400)
         self._payload_save_timer.timeout.connect(self._save_payload_sets)
+
+        self._result_highlight_timer = QTimer(self)
+        self._result_highlight_timer.setSingleShot(True)
+        self._result_highlight_timer.setInterval(250)
+        self._result_highlight_timer.timeout.connect(self._refresh_result_highlights)
 
         self._build_ui()
         self._apply_dark_theme()
@@ -301,15 +567,15 @@ class MainWindow(QMainWindow):
         left.addWidget(self.payload_set_list, 1)
 
         set_buttons = QHBoxLayout()
-        add_set_button = QPushButton("+ Set")
-        add_set_button.clicked.connect(self.add_payload_set)
-        set_buttons.addWidget(add_set_button)
-        rename_set_button = QPushButton("Rename")
-        rename_set_button.clicked.connect(self.rename_payload_set)
-        set_buttons.addWidget(rename_set_button)
-        remove_set_button = QPushButton("− Set")
-        remove_set_button.clicked.connect(self.remove_payload_set)
-        set_buttons.addWidget(remove_set_button)
+        self.add_set_button = QPushButton("+ Set")
+        self.add_set_button.clicked.connect(self.add_payload_set)
+        set_buttons.addWidget(self.add_set_button)
+        self.rename_set_button = QPushButton("Rename")
+        self.rename_set_button.clicked.connect(self.rename_payload_set)
+        set_buttons.addWidget(self.rename_set_button)
+        self.remove_set_button = QPushButton("− Set")
+        self.remove_set_button.clicked.connect(self.remove_payload_set)
+        set_buttons.addWidget(self.remove_set_button)
         left.addLayout(set_buttons)
 
         left_widget = QWidget()
@@ -338,21 +604,27 @@ class MainWindow(QMainWindow):
         payload_toolbar = QHBoxLayout()
         payload_toolbar.addWidget(QLabel("One payload per line"))
         payload_toolbar.addStretch(1)
-        load_button = QPushButton("Load File…")
-        load_button.clicked.connect(self.load_payload_file)
-        payload_toolbar.addWidget(load_button)
-        add_payload_button = QPushButton("Add Payload")
-        add_payload_button.clicked.connect(self.add_payload)
-        payload_toolbar.addWidget(add_payload_button)
-        delete_payload_button = QPushButton("Delete Selected")
-        delete_payload_button.clicked.connect(self.delete_selected_payloads)
-        payload_toolbar.addWidget(delete_payload_button)
+        self.load_payload_button = QPushButton("Load File…")
+        self.load_payload_button.clicked.connect(self.load_payload_file)
+        payload_toolbar.addWidget(self.load_payload_button)
+        self.add_payload_button = QPushButton("Add Payload")
+        self.add_payload_button.clicked.connect(self.add_payload)
+        payload_toolbar.addWidget(self.add_payload_button)
+        self.delete_payload_button = QPushButton("Delete Selected")
+        self.delete_payload_button.clicked.connect(self.delete_selected_payloads)
+        payload_toolbar.addWidget(self.delete_payload_button)
         right.addLayout(payload_toolbar)
 
-        self.payload_edit = QPlainTextEdit(self.payload_documents[0])
+        self.payload_source_label = QLabel()
+        self.payload_source_label.setObjectName("mutedLabel")
+        self.payload_source_label.setWordWrap(True)
+        right.addWidget(self.payload_source_label)
+
+        self.payload_edit = QPlainTextEdit()
         self.payload_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.payload_edit.textChanged.connect(self._payload_text_changed)
         right.addWidget(self.payload_edit, 1)
+        self._show_payload_set(0)
         self.position_payload_combos: list[QComboBox] = []
         self.position_mapping_row_widgets: list[PositionMappingRow] = []
         self.position_mapping_labels: list[QLabel] = []
@@ -480,10 +752,13 @@ class MainWindow(QMainWindow):
         layout.addLayout(filter_layout)
 
         splitter = QSplitter(Qt.Orientation.Vertical)
-        self.results_table = QTableWidget(0, 8)
-        self.results_table.setHorizontalHeaderLabels(
-            ["#", "Payload", "Status", "Length", "Words", "Lines", "Time", "Match"]
-        )
+        self.results_table = QTableView()
+        self.result_model = ResultTableModel(self)
+        self.result_proxy = ResultFilterProxyModel(self)
+        self.result_proxy.setSourceModel(self.result_model)
+        self.result_proxy.setSortRole(ResultTableModel.SORT_ROLE)
+        self.result_proxy.setDynamicSortFilter(True)
+        self.results_table.setModel(self.result_proxy)
         self.results_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.results_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -499,7 +774,8 @@ class MainWindow(QMainWindow):
         header.resizeSection(4, 70)
         header.resizeSection(5, 65)
         header.resizeSection(6, 90)
-        self.results_table.currentCellChanged.connect(self.show_selected_record)
+        self.results_table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
+        self.results_table.selectionModel().currentChanged.connect(self.show_selected_record)
         splitter.addWidget(self.results_table)
 
         self.viewer_tabs = QTabWidget()
@@ -689,7 +965,7 @@ class MainWindow(QMainWindow):
     def _payload_text_changed(self) -> None:
         if not self._loading_payload and 0 <= self.active_payload_index < len(
             self.payload_documents
-        ):
+        ) and self.payload_file_paths[self.active_payload_index] is None:
             self.payload_documents[self.active_payload_index] = self.payload_edit.toPlainText()
             self._schedule_payload_save()
 
@@ -697,8 +973,40 @@ class MainWindow(QMainWindow):
         if new_index < 0 or new_index >= len(self.payload_documents):
             return
         self.active_payload_index = new_index
+        self._show_payload_set(new_index)
+
+    def _show_payload_set(self, index: int) -> None:
+        if not hasattr(self, "payload_edit") or not 0 <= index < len(self.payload_documents):
+            return
         self._loading_payload = True
-        self.payload_edit.setPlainText(self.payload_documents[new_index])
+        file_path = self.payload_file_paths[index]
+        if file_path is None:
+            self.payload_edit.setReadOnly(False)
+            self.payload_edit.setPlainText(self.payload_documents[index])
+            self.payload_source_label.setText("Editable payload set — one payload per line.")
+            self.payload_source_label.setToolTip("")
+            self.add_payload_button.setEnabled(True)
+            self.delete_payload_button.setEnabled(True)
+        else:
+            count = self.payload_file_counts[index]
+            size = self.payload_file_sizes[index]
+            available = Path(file_path).is_file()
+            status = (
+                f"Imported {count:,} payloads from {Path(file_path).name} "
+                f"({_format_file_size(size)}). Contents are not displayed to keep the "
+                "interface responsive; the file will still be used during fuzzing."
+            )
+            if not available:
+                status = (
+                    f"Wordlist unavailable: {Path(file_path).name}. Load the file again before "
+                    "starting fuzzing."
+                )
+            self.payload_edit.setReadOnly(True)
+            self.payload_edit.clear()
+            self.payload_source_label.setText(status)
+            self.payload_source_label.setToolTip(file_path)
+            self.add_payload_button.setEnabled(False)
+            self.delete_payload_button.setEnabled(False)
         self._loading_payload = False
 
     def add_payload_set(self) -> None:
@@ -720,6 +1028,10 @@ class MainWindow(QMainWindow):
         index = len(self.payload_documents)
         self.payload_set_names.append(name)
         self.payload_documents.append(content)
+        self.payload_file_paths.append(None)
+        self.payload_file_counts.append(0)
+        self.payload_file_sizes.append(0)
+        self.payload_file_mtimes.append(0)
         self._updating_payload_names = True
         self.payload_set_list.addItem(name)
         item = self.payload_set_list.item(self.payload_set_list.count() - 1)
@@ -784,6 +1096,10 @@ class MainWindow(QMainWindow):
         self.position_payload_set_indices = new_mapping
         self.payload_set_names.pop(index)
         self.payload_documents.pop(index)
+        self.payload_file_paths.pop(index)
+        self.payload_file_counts.pop(index)
+        self.payload_file_sizes.pop(index)
+        self.payload_file_mtimes.pop(index)
         self.payload_set_list.takeItem(index)
         self.payload_set_list.setCurrentRow(min(index, len(self.payload_documents) - 1))
         self._rebuild_position_payload_mapping()
@@ -974,6 +1290,13 @@ class MainWindow(QMainWindow):
         return contexts
 
     def load_payload_file(self) -> None:
+        if self.payload_file_loader is not None and self.payload_file_loader.isRunning():
+            QMessageBox.information(
+                self,
+                "Wordlist import",
+                "A wordlist is already being imported.",
+            )
+            return
         filename, _ = QFileDialog.getOpenFileName(
             self,
             "Load payload list",
@@ -982,12 +1305,72 @@ class MainWindow(QMainWindow):
         )
         if not filename:
             return
-        try:
-            text = Path(filename).read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            QMessageBox.critical(self, "Could not load payloads", str(exc))
+        self._begin_payload_file_import(filename)
+
+    def _begin_payload_file_import(self, filename: str) -> None:
+        self._payload_import_target_index = self.active_payload_index
+        self._set_payload_import_controls_enabled(False)
+        self.payload_source_label.setText(
+            f"Importing {Path(filename).name} in the background…"
+        )
+        self.statusBar().showMessage(f"Inspecting wordlist {Path(filename).name}…")
+        self.payload_file_loader = PayloadFileLoader(
+            filename,
+            self.PAYLOAD_PREVIEW_MAX_BYTES,
+            self,
+        )
+        self.payload_file_loader.loaded.connect(self._payload_file_loaded)
+        self.payload_file_loader.failed.connect(self._payload_file_load_failed)
+        self.payload_file_loader.finished.connect(self._payload_file_loader_finished)
+        self.payload_file_loader.start()
+
+    def _payload_file_loaded(self, inspection: PayloadFileInspection) -> None:
+        index = self._payload_import_target_index
+        if index is None or not 0 <= index < len(self.payload_documents):
             return
-        self.payload_edit.setPlainText(text.rstrip("\r\n"))
+        if inspection.preview_text is not None:
+            self.payload_documents[index] = inspection.preview_text
+            self.payload_file_paths[index] = None
+            self.payload_file_counts[index] = 0
+            self.payload_file_sizes[index] = 0
+            self.payload_file_mtimes[index] = 0
+        else:
+            self.payload_documents[index] = ""
+            self.payload_file_paths[index] = inspection.path
+            self.payload_file_counts[index] = inspection.payload_count
+            self.payload_file_sizes[index] = inspection.size_bytes
+            self.payload_file_mtimes[index] = inspection.modified_ns
+        self._save_payload_sets()
+        if index == self.active_payload_index:
+            self._show_payload_set(index)
+        self.statusBar().showMessage(
+            f"Imported {inspection.payload_count:,} payloads from {Path(inspection.path).name}."
+        )
+
+    def _payload_file_load_failed(self, error: str) -> None:
+        QMessageBox.critical(self, "Could not load payloads", error)
+        self.statusBar().showMessage("Wordlist import failed.")
+
+    def _payload_file_loader_finished(self) -> None:
+        loader = self.payload_file_loader
+        self.payload_file_loader = None
+        self._payload_import_target_index = None
+        self._set_payload_import_controls_enabled(True)
+        if loader is not None:
+            loader.deleteLater()
+        self._show_payload_set(self.active_payload_index)
+
+    def _set_payload_import_controls_enabled(self, enabled: bool) -> None:
+        self.payload_set_list.setEnabled(enabled)
+        self.add_set_button.setEnabled(enabled)
+        self.rename_set_button.setEnabled(enabled)
+        self.remove_set_button.setEnabled(enabled)
+        self.load_payload_button.setEnabled(enabled)
+        if enabled:
+            self._show_payload_set(self.active_payload_index)
+        else:
+            self.add_payload_button.setEnabled(False)
+            self.delete_payload_button.setEnabled(False)
 
     def add_payload(self) -> None:
         value, accepted = QInputDialog.getText(self, "Add payload", "Payload")
@@ -1009,42 +1392,82 @@ class MainWindow(QMainWindow):
         del lines[start_block : end_block + 1]
         self.payload_edit.setPlainText("\n".join(lines))
 
-    def _payload_sets(self) -> list[list[str]]:
+    def _payload_sets(self) -> list[PayloadSource]:
         self._payload_text_changed()
-        return [
-            [line.rstrip("\r") for line in document.splitlines() if line.rstrip("\r") != ""]
-            for document in self.payload_documents
-        ]
+        payload_sets: list[PayloadSource] = []
+        for index, document in enumerate(self.payload_documents):
+            file_path = self.payload_file_paths[index]
+            if file_path is None:
+                payload_sets.append(
+                    [
+                        line.rstrip("\r")
+                        for line in document.splitlines()
+                        if line.rstrip("\r") != ""
+                    ]
+                )
+                continue
+            path = Path(file_path)
+            try:
+                metadata = path.stat()
+            except OSError as exc:
+                raise PayloadError(
+                    f"The wordlist {path.name!r} is unavailable. Load it again before "
+                    f"fuzzing: {exc}"
+                ) from exc
+            if (
+                metadata.st_size != self.payload_file_sizes[index]
+                or metadata.st_mtime_ns != self.payload_file_mtimes[index]
+            ):
+                raise PayloadError(
+                    f"The wordlist {path.name!r} changed after it was imported. Load it again "
+                    "so its payload count can be refreshed."
+                )
+            payload_sets.append(FilePayloadSource(file_path, self.payload_file_counts[index]))
+        return payload_sets
 
-    def _load_payload_sets(self) -> tuple[list[str], list[str]]:
+    def _load_payload_sets(
+        self,
+    ) -> tuple[list[str], list[str], list[str | None], list[int], list[int], list[int]]:
         default_names = ["Payload set 1"]
         default_documents = ["admin\ntest\npassword\n123456"]
+        default_result = (default_names, default_documents, [None], [0], [0], [0])
         serialized = self.settings.value(self.PAYLOAD_SETTINGS_KEY, "")
         if not isinstance(serialized, str) or not serialized:
-            return default_names, default_documents
+            return default_result
         try:
             saved_sets = json.loads(serialized)
         except (TypeError, json.JSONDecodeError):
-            return default_names, default_documents
+            return default_result
         if not isinstance(saved_sets, list) or not saved_sets:
-            return default_names, default_documents
+            return default_result
 
         names: list[str] = []
         documents: list[str] = []
+        file_paths: list[str | None] = []
+        file_counts: list[int] = []
+        file_sizes: list[int] = []
+        file_mtimes: list[int] = []
         for index, saved_set in enumerate(saved_sets, start=1):
             if not isinstance(saved_set, dict):
                 continue
             name = saved_set.get("name")
             content = saved_set.get("content")
-            if not isinstance(content, str):
+            file_path = saved_set.get("file_path")
+            if not isinstance(content, str) or (
+                file_path is not None and not isinstance(file_path, str)
+            ):
                 continue
             if not isinstance(name, str) or not name.strip():
                 name = f"Payload set {index}"
             names.append(name.strip())
             documents.append(content)
+            file_paths.append(file_path or None)
+            file_counts.append(_safe_non_negative_int(saved_set.get("payload_count")))
+            file_sizes.append(_safe_non_negative_int(saved_set.get("file_size")))
+            file_mtimes.append(_safe_non_negative_int(saved_set.get("file_modified_ns")))
         if not names:
-            return default_names, default_documents
-        return names, documents
+            return default_result
+        return names, documents, file_paths, file_counts, file_sizes, file_mtimes
 
     def _load_position_payload_mapping(self) -> list[int]:
         serialized = self.settings.value(self.POSITION_MAPPING_SETTINGS_KEY, "")
@@ -1069,8 +1492,17 @@ class MainWindow(QMainWindow):
 
     def _save_payload_sets(self) -> None:
         saved_sets = [
-            {"name": name, "content": content}
-            for name, content in zip(self.payload_set_names, self.payload_documents)
+            {
+                "name": name,
+                "content": content,
+                "file_path": self.payload_file_paths[index],
+                "payload_count": self.payload_file_counts[index],
+                "file_size": self.payload_file_sizes[index],
+                "file_modified_ns": self.payload_file_mtimes[index],
+            }
+            for index, (name, content) in enumerate(
+                zip(self.payload_set_names, self.payload_documents)
+            )
         ]
         self.settings.setValue(
             self.PAYLOAD_SETTINGS_KEY,
@@ -1085,9 +1517,9 @@ class MainWindow(QMainWindow):
     def _payload_sets_for_strategy(
         self,
         strategy: FuzzStrategy,
-        payload_sets: list[list[str]],
+        payload_sets: list[PayloadSource],
         position_count: int,
-    ) -> list[list[str]]:
+    ) -> list[PayloadSource]:
         if position_count < 1:
             raise PayloadError("Add at least one injection position with § markers.")
         if len(self.position_payload_set_indices) < position_count:
@@ -1132,14 +1564,21 @@ class MainWindow(QMainWindow):
     def start_fuzzing(self) -> None:
         if self.worker and self.worker.isRunning():
             return
+        if self.payload_file_loader is not None and self.payload_file_loader.isRunning():
+            QMessageBox.information(
+                self,
+                "Wordlist import",
+                "Wait for the wordlist import to finish before starting fuzzing.",
+            )
+            return
         raw_template = self.raw_request_edit.toPlainText()
         self._save_payload_sets()
         strategy = FuzzStrategy(self.strategy_combo.currentText())
-        all_payload_sets = self._payload_sets()
         rules = self._analysis_rules()
         config = self._fuzz_config()
 
         try:
+            all_payload_sets = self._payload_sets()
             originals = extract_positions(raw_template)
             payload_sets = self._payload_sets_for_strategy(
                 strategy,
@@ -1186,7 +1625,7 @@ class MainWindow(QMainWindow):
             rules,
             self,
         )
-        self.worker.result_ready.connect(self.add_result)
+        self.worker.result_batch_ready.connect(self.add_results)
         self.worker.fuzz_completed.connect(self._fuzz_completed)
         self.worker.fuzz_failed.connect(self._fuzz_failed)
         self.worker.finished.connect(self._fuzz_thread_closed)
@@ -1222,7 +1661,7 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         if not self._fuzz_outcome:
             self.progress_label.setText("Stopped")
-        self.results_table.setSortingEnabled(True)
+        self._refresh_result_highlights()
         worker = self.worker
         self.worker = None
         if worker is not None:
@@ -1230,11 +1669,7 @@ class MainWindow(QMainWindow):
 
     def _clear_results(self) -> None:
         self.records.clear()
-        self.results_table.setSortingEnabled(False)
-        self.results_table.setRowCount(0)
-        self.results_table.horizontalHeader().setSortIndicator(
-            0, Qt.SortOrder.AscendingOrder
-        )
+        self.result_model.clear()
         self.result_count_label.setText("0 results")
         for viewer in (
             self.request_view,
@@ -1247,115 +1682,31 @@ class MainWindow(QMainWindow):
             self.browser_view.setHtml(self._empty_browser_document(), QUrl("about:blank"))
 
     def add_result(self, record: ResponseRecord) -> None:
-        self.records[record.sequence] = record
-        sorting = self.results_table.isSortingEnabled()
-        self.results_table.setSortingEnabled(False)
-        row = self.results_table.rowCount()
-        self.results_table.insertRow(row)
+        self.add_results([record])
 
-        sequence_item = NumericTableItem(str(record.sequence))
-        sequence_item.setData(NumericTableItem.SORT_ROLE, record.sequence)
-        sequence_item.setData(Qt.ItemDataRole.UserRole, record.sequence)
-        self.results_table.setItem(row, 0, sequence_item)
-        self.results_table.setItem(row, 1, QTableWidgetItem(record.payload_label))
-
-        status_text = str(record.status_code) if record.status_code is not None else "ERR"
-        status_item = NumericTableItem(status_text)
-        status_item.setData(
-            NumericTableItem.SORT_ROLE,
-            record.status_code if record.status_code is not None else -1,
-        )
-        if record.error:
-            status_item.setToolTip(record.error)
-        self.results_table.setItem(row, 2, status_item)
-        self._set_numeric_cell(row, 3, str(record.length), record.length)
-        self._set_numeric_cell(row, 4, str(record.words), record.words)
-        self._set_numeric_cell(row, 5, str(record.lines), record.lines)
-        self._set_numeric_cell(row, 6, f"{record.elapsed_ms:.0f} ms", record.elapsed_ms)
-        match_item = QTableWidgetItem(record.match_summary)
-        match_item.setToolTip(record.match_summary)
-        self.results_table.setItem(row, 7, match_item)
-
-        self.results_table.setSortingEnabled(sorting)
-        self.completed_results += 1
+    def add_results(self, records: list[ResponseRecord]) -> None:
+        if not records:
+            return
+        self.records.update((record.sequence, record) for record in records)
+        self.result_model.append_records(records)
+        self.completed_results += len(records)
         self.progress_label.setText(
             f"{self.completed_results:,} / {self.expected_results:,}"
         )
         self.result_count_label.setText(f"{len(self.records):,} results")
-        self._refresh_outlier_marks()
-        self.apply_result_filter(self.filter_edit.text())
+        self._result_highlight_timer.start()
 
-    def _set_numeric_cell(self, row: int, column: int, text: str, value: float) -> None:
-        item = NumericTableItem(text)
-        item.setData(NumericTableItem.SORT_ROLE, value)
-        self.results_table.setItem(row, column, item)
-
-    def _refresh_outlier_marks(self) -> None:
-        neutral = QColor(Qt.GlobalColor.transparent)
-        status_color = QColor("#31577d")
-        length_color = QColor("#3d356f")
-        time_color = QColor("#56477d")
-        error_color = QColor("#6e2931")
-        records = list(self.records.values())
-
-        successful = [record for record in records if record.status_code is not None]
-        status_counts: dict[int, int] = {}
-        for record in successful:
-            assert record.status_code is not None
-            status_counts[record.status_code] = status_counts.get(record.status_code, 0) + 1
-        modal_status_count = max(status_counts.values(), default=0)
-
-        lengths = [record.length for record in successful]
-        times = [record.elapsed_ms for record in successful]
-        median_length = statistics.median(lengths) if lengths else 0
-        median_time = statistics.median(times) if times else 0
-
-        for row in range(self.results_table.rowCount()):
-            for column in (2, 3, 6):
-                item = self.results_table.item(row, column)
-                if item:
-                    item.setBackground(neutral)
-            sequence_item = self.results_table.item(row, 0)
-            if not sequence_item:
-                continue
-            record = self.records.get(sequence_item.data(Qt.ItemDataRole.UserRole))
-            if not record:
-                continue
-            if record.status_code is None:
-                self.results_table.item(row, 2).setBackground(error_color)
-                continue
-            if (
-                len(successful) >= 3
-                and status_counts.get(record.status_code, 0) < modal_status_count
-                and status_counts.get(record.status_code, 0) <= max(1, len(successful) // 3)
-            ):
-                self.results_table.item(row, 2).setBackground(status_color)
-            if len(lengths) >= 4 and abs(record.length - median_length) > max(
-                30, median_length * 0.25
-            ):
-                self.results_table.item(row, 3).setBackground(length_color)
-            if len(times) >= 4 and abs(record.elapsed_ms - median_time) > max(
-                300, median_time
-            ):
-                self.results_table.item(row, 6).setBackground(time_color)
+    def _refresh_result_highlights(self) -> None:
+        self.result_model.refresh_highlights()
 
     def apply_result_filter(self, text: str) -> None:
-        needle = text.casefold().strip()
-        for row in range(self.results_table.rowCount()):
-            row_text = " ".join(
-                self.results_table.item(row, column).text()
-                for column in range(self.results_table.columnCount())
-                if self.results_table.item(row, column)
-            ).casefold()
-            self.results_table.setRowHidden(row, bool(needle and needle not in row_text))
+        self.result_proxy.set_filter_text(text)
 
-    def show_selected_record(self, current_row: int, _current_column: int, *_: int) -> None:
-        if current_row < 0:
+    def show_selected_record(self, current: QModelIndex, _previous: QModelIndex) -> None:
+        if not current.isValid():
             return
-        item = self.results_table.item(current_row, 0)
-        if not item:
-            return
-        record = self.records.get(item.data(Qt.ItemDataRole.UserRole))
+        source_index = self.result_proxy.mapToSource(current)
+        record = self.result_model.record_at(source_index.row())
         if not record:
             return
         self.request_view.setPlainText(record.request_raw)
@@ -1413,6 +1764,16 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._save_payload_sets()
+        if self.payload_file_loader is not None and self.payload_file_loader.isRunning():
+            self.payload_file_loader.requestInterruption()
+            if not self.payload_file_loader.wait(3000):
+                QMessageBox.warning(
+                    self,
+                    "Wordlist import still stopping",
+                    "The wordlist import is still stopping. Try closing again shortly.",
+                )
+                event.ignore()
+                return
         if self.browser_view is not None:
             self.browser_view.stop()
         if self.worker and self.worker.isRunning():
@@ -1445,15 +1806,15 @@ class MainWindow(QMainWindow):
             #startButton { background: #0f6f65; border-color: #22c7a9; font-weight: 600; }
             #startButton:hover { background: #138578; }
             #stopButton { background: #6e2931; border-color: #9b414c; }
-            QPlainTextEdit, QLineEdit, QListWidget, QTableWidget, QComboBox,
+            QPlainTextEdit, QLineEdit, QListWidget, QTableView, QComboBox,
             QSpinBox, QDoubleSpinBox { background: #141619; color: #e8e8e8;
                                      border: 1px solid #3b3f46; selection-background-color: #176b73; }
             QPlainTextEdit { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 10pt; }
             #requestEditor { font-size: 11pt; }
             QHeaderView::section { background: #2b2f35; color: #d8dadd;
                                    border: 0; border-right: 1px solid #41464e; padding: 6px; }
-            QTableWidget { gridline-color: #30343a; alternate-background-color: #1d2024; }
-            QTableWidget::item:selected { background: #165e69; }
+            QTableView { gridline-color: #30343a; alternate-background-color: #1d2024; }
+            QTableView::item:selected { background: #165e69; }
             QGroupBox { border: 1px solid #3b3f46; border-radius: 4px; margin-top: 10px;
                         padding-top: 12px; font-weight: 600; }
             QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
@@ -1461,3 +1822,19 @@ class MainWindow(QMainWindow):
             QToolTip { background: #101214; color: #ffffff; border: 1px solid #555b64; }
             """
         )
+
+
+def _safe_non_negative_int(value: object) -> int:
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _format_file_size(size_bytes: int) -> str:
+    size = float(size_bytes)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size_bytes} B"

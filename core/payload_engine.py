@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import itertools
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
 from urllib.parse import quote
 
 from models.entities import FuzzCase, FuzzStrategy
@@ -9,6 +11,79 @@ from models.entities import FuzzCase, FuzzStrategy
 
 class PayloadError(ValueError):
     pass
+
+
+class PayloadSource(Protocol):
+    def __len__(self) -> int: ...
+
+    def __iter__(self) -> Iterator[str]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PayloadFileInspection:
+    path: str
+    size_bytes: int
+    modified_ns: int
+    payload_count: int
+    preview_text: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class FilePayloadSource:
+    """Restartable, lazy payload source backed by a local text file."""
+
+    path: str
+    payload_count: int
+
+    def __len__(self) -> int:
+        return self.payload_count
+
+    def __iter__(self) -> Iterator[str]:
+        try:
+            with Path(self.path).open("r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    payload = line.rstrip("\r\n")
+                    if payload != "":
+                        yield payload
+        except OSError as exc:
+            raise PayloadError(f"Could not read wordlist {self.path!r}: {exc}") from exc
+
+
+def inspect_payload_file(
+    path: str | Path,
+    preview_limit_bytes: int,
+    cancelled: Callable[[], bool] | None = None,
+) -> PayloadFileInspection:
+    """Inspect a payload file without decoding large files into memory."""
+
+    file_path = Path(path)
+    try:
+        metadata = file_path.stat()
+        if metadata.st_size <= preview_limit_bytes:
+            text = file_path.read_text(encoding="utf-8", errors="replace").rstrip("\r\n")
+            payload_count = sum(
+                1 for line in text.splitlines() if line.rstrip("\r") != ""
+            )
+            preview_text: str | None = text
+        else:
+            payload_count = 0
+            with file_path.open("rb") as handle:
+                for line_number, line in enumerate(handle, start=1):
+                    if cancelled is not None and line_number % 4096 == 0 and cancelled():
+                        raise InterruptedError("Payload file inspection was cancelled.")
+                    if line.rstrip(b"\r\n") != b"":
+                        payload_count += 1
+            preview_text = None
+    except OSError as exc:
+        raise PayloadError(f"Could not load payloads from {str(file_path)!r}: {exc}") from exc
+
+    return PayloadFileInspection(
+        path=str(file_path.resolve()),
+        size_bytes=metadata.st_size,
+        modified_ns=metadata.st_mtime_ns,
+        payload_count=payload_count,
+        preview_text=preview_text,
+    )
 
 
 def extract_positions(raw_template: str) -> list[str]:
@@ -55,7 +130,7 @@ def render_positions(raw_template: str, values: Sequence[str]) -> str:
 def validate_payload_sets(
     strategy: FuzzStrategy,
     position_count: int,
-    payload_sets: Sequence[Sequence[str]],
+    payload_sets: Sequence[PayloadSource],
 ) -> None:
     if position_count < 1:
         raise PayloadError("Add at least one injection position with § markers.")
@@ -81,7 +156,7 @@ def validate_payload_sets(
 def fuzz_case_count(
     strategy: FuzzStrategy,
     position_count: int,
-    payload_sets: Sequence[Sequence[str]],
+    payload_sets: Sequence[PayloadSource],
 ) -> int:
     validate_payload_sets(strategy, position_count, payload_sets)
     if strategy == FuzzStrategy.SNIPE:
@@ -102,7 +177,7 @@ def fuzz_case_count(
 def generate_fuzz_cases(
     raw_template: str,
     strategy: FuzzStrategy,
-    payload_sets: Sequence[Sequence[str]],
+    payload_sets: Sequence[PayloadSource],
     url_encode_payloads: bool = False,
 ) -> Iterator[FuzzCase]:
     originals = extract_positions(raw_template)
@@ -145,7 +220,7 @@ def generate_fuzz_cases(
     combinations = (
         zip(*active_sets)
         if strategy == FuzzStrategy.FORKSTRIKE
-        else itertools.product(*active_sets)
+        else _lazy_product(active_sets)
     )
     for combination in combinations:
         values = tuple(combination)
@@ -164,3 +239,15 @@ def generate_fuzz_cases(
 
 def _prepare_payload(payload: str, url_encode: bool) -> str:
     return quote(payload, safe="") if url_encode else payload
+
+
+def _lazy_product(payload_sets: Sequence[PayloadSource]) -> Iterator[tuple[str, ...]]:
+    """Cartesian product that keeps restartable file sources out of memory."""
+
+    if not payload_sets:
+        yield ()
+        return
+    first, *remaining = payload_sets
+    for value in first:
+        for suffix in _lazy_product(remaining):
+            yield (value, *suffix)
